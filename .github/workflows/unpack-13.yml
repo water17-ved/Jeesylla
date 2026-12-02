@@ -1,28 +1,77 @@
-name: Extract Project Files
+
+name: Extract Uploaded ZIP Files
 
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
 
 permissions:
   contents: write
 
 jobs:
-  unpack:
+  unzip:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Check out repository
+      - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Unzip 13@a.zip at repo root
-        run: unzip -o "13@a.zip"
+      - name: Extract newly uploaded ZIP files
+        shell: bash
+        run: |
+          set -e
 
-      - name: Verify extracted project files
-        run: ls -la package.json src/App.tsx
+          BEFORE="${{ github.event.before }}"
+          AFTER="${{ github.sha }}"
 
-      - name: Commit and push extracted files
+          if [[ "$BEFORE" =~ ^0+$ ]]; then
+            CHANGED=$(git ls-tree -r --name-only "$AFTER")
+          else
+            CHANGED=$(git diff --diff-filter=A --name-only "$BEFORE" "$AFTER")
+          fi
+
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            [[ "$file" != *.zip ]] && continue
+            [[ ! -f "$file" ]] && continue
+
+            echo "Extracting: $file"
+
+            destination="${file%.zip}"
+            mkdir -p "$destination"
+
+            python3 - "$file" "$destination" <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          archive = Path(sys.argv[1])
+          destination = Path(sys.argv[2]).resolve()
+
+          with zipfile.ZipFile(archive) as z:
+              for item in z.infolist():
+                  target = (destination / item.filename).resolve()
+                  if target != destination and destination not in target.parents:
+                      raise ValueError("Unsafe ZIP path: " + item.filename)
+              z.extractall(destination)
+          PY
+
+          done <<< "$CHANGED"
+
+      - name: Commit extracted files
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git add -A
-          git commit -m "Extract 13@a.zip project files" || echo "No changes to commit"
-          git push
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Automatically extract uploaded ZIP files"
+            git push
+          else
+            echo "No extracted files to commit."
+          fi
