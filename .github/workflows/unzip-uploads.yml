@@ -1,4 +1,3 @@
-
 name: Extract Uploaded ZIP Files
 
 on:
@@ -6,72 +5,94 @@ on:
     branches:
       - main
       - master
+  workflow_dispatch:
 
 permissions:
   contents: write
 
-jobs:
-  unzip:
-    runs-on: ubuntu-latest
+concurrency:
+  group: extract-uploaded-zips
+  cancel-in-progress: false
 
+jobs:
+  extract:
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Check out repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Extract newly uploaded ZIP files
+      - name: Find ZIP files to extract
+        id: find-zips
         shell: bash
         run: |
-          set -e
-
-          BEFORE="${{ github.event.before }}"
-          AFTER="${{ github.sha }}"
-
-          if [[ "$BEFORE" =~ ^0+$ ]]; then
-            CHANGED=$(git ls-tree -r --name-only "$AFTER")
+          set -euo pipefail
+          event="${GITHUB_EVENT_NAME}"
+          if [[ "$event" == "workflow_dispatch" ]]; then
+            mapfile -d '' ZIP_FILES < <(git ls-files -z -- '*.zip')
           else
-            CHANGED=$(git diff --diff-filter=A --name-only "$BEFORE" "$AFTER")
+            before="${{ github.event.before }}"
+            after="${{ github.sha }}"
+            if [[ -z "$before" || "$before" =~ ^0+$ ]]; then
+              mapfile -d '' ZIP_FILES < <(git ls-tree -r -z --name-only "$after" | grep -z -E '\.zip$' || true)
+            else
+              mapfile -d '' ZIP_FILES < <(git diff --diff-filter=AM -z --name-only "$before" "$after" -- '*.zip')
+            fi
           fi
 
-          while IFS= read -r file; do
-            [[ -z "$file" ]] && continue
-            [[ "$file" != *.zip ]] && continue
-            [[ ! -f "$file" ]] && continue
+          printf 'Found %s ZIP file(s).\n' "${#ZIP_FILES[@]}"
+          {
+            echo 'zip_files<<EOF'
+            printf '%s\n' "${ZIP_FILES[@]}"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
 
-            echo "Extracting: $file"
+      - name: Extract ZIP files safely
+        if: steps.find-zips.outputs.zip_files != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r zip_file; do
+            [[ -n "$zip_file" ]] || continue
+            python - "$zip_file" <<'PY'
+          import pathlib, stat, sys, zipfile
 
-            destination="${file%.zip}"
-            mkdir -p "$destination"
+          archive = pathlib.Path(sys.argv[1])
+          destination = archive.with_suffix("")
+          destination.mkdir(parents=True, exist_ok=True)
+          root = destination.resolve()
 
-            python3 - "$file" "$destination" <<'PY'
-          import sys
-          import zipfile
-          from pathlib import Path
-
-          archive = Path(sys.argv[1])
-          destination = Path(sys.argv[2]).resolve()
-
-          with zipfile.ZipFile(archive) as z:
-              for item in z.infolist():
-                  target = (destination / item.filename).resolve()
-                  if target != destination and destination not in target.parents:
-                      raise ValueError("Unsafe ZIP path: " + item.filename)
-              z.extractall(destination)
+          with zipfile.ZipFile(archive) as zf:
+              for item in zf.infolist():
+                  name = item.filename.replace("\\", "/")
+                  target = (destination / name).resolve()
+                  if target != root and root not in target.parents:
+                      raise SystemExit(f"Unsafe ZIP path rejected: {item.filename}")
+                  mode = item.external_attr >> 16
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"Symbolic link rejected: {item.filename}")
+                  if item.is_dir():
+                      target.mkdir(parents=True, exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      with zf.open(item) as source, target.open("wb") as output:
+                          while chunk := source.read(1024 * 1024):
+                              output.write(chunk)
+          print(f"Extracted {archive} -> {destination}")
           PY
-
-          done <<< "$CHANGED"
+          done <<< "${{ steps.find-zips.outputs.zip_files }}"
 
       - name: Commit extracted files
+        shell: bash
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
           git add -A
-
-          if ! git diff --cached --quiet; then
-            git commit -m "Automatically extract uploaded ZIP files"
-            git push
+          if git diff --cached --quiet; then
+            echo "No extracted changes to commit."
           else
-            echo "No extracted files to commit."
+            git commit -m "Extract uploaded ZIP archives"
+            git push
           fi
