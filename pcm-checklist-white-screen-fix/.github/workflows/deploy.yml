@@ -1,0 +1,67 @@
+name: Deploy PCM Checklist to GitHub Pages
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+  # A push made by GITHUB_TOKEN does not trigger another push workflow.
+  # This event deploys after the ZIP extraction workflow has committed files.
+  workflow_run:
+    workflows: ["Extract Uploaded ZIP Files"]
+    types: [completed]
+    branches: [main, master]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile
+      - name: Type-check project
+        run: bun run lint
+      - name: Build site
+        run: bun run build
+      - name: Verify production output
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s dist/index.html
+          if ! grep -Eq 'assets/[^" ]+\.js' dist/index.html; then
+            echo "Build output does not reference a generated JavaScript bundle."
+            exit 1
+          fi
+          find dist -maxdepth 2 -type f | sort | head -80
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./dist
+
+  deploy:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
